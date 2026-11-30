@@ -18,17 +18,64 @@ package com.scrolless.app.feature.settings
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.scrolless.app.core.repository.PinLockRepository
 import com.scrolless.app.core.repository.UserSettingsStore
+import com.scrolless.app.designsystem.component.PinEntryMode
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 @HiltViewModel
-class SettingsViewModel @Inject constructor(private val userSettingsStore: UserSettingsStore) : ViewModel() {
+class SettingsViewModel @Inject constructor(
+    private val userSettingsStore: UserSettingsStore,
+    private val pinLockRepository: PinLockRepository,
+) : ViewModel() {
+
+    private val _pinGate = MutableStateFlow<PinGateRequest?>(null)
+
+    /** Non-null while a gated action is waiting on PIN entry (or its first-time creation). */
+    val pinGateState: StateFlow<PinGateRequest?> = _pinGate
+
+    private var pendingGatedAction: (() -> Unit)? = null
+
+    /** Changing how long Pause lasts requires the PIN, same as starting a Pause does. */
+    private fun runGated(action: () -> Unit) {
+        pendingGatedAction = action
+        viewModelScope.launch {
+            val pinAlreadySet = pinLockRepository.isPinSet().first()
+            _pinGate.value = PinGateRequest(mode = if (pinAlreadySet) PinEntryMode.Enter else PinEntryMode.Create)
+        }
+    }
+
+    fun onPinGateSubmit(pin: String) {
+        val request = _pinGate.value ?: return
+        viewModelScope.launch {
+            val approved = if (request.mode == PinEntryMode.Create) {
+                pinLockRepository.setPin(pin)
+                true
+            } else {
+                pinLockRepository.verifyPin(pin)
+            }
+            if (approved) {
+                _pinGate.value = null
+                pendingGatedAction?.invoke()
+                pendingGatedAction = null
+            } else {
+                _pinGate.value = request.copy(isError = true)
+            }
+        }
+    }
+
+    fun onPinGateDismiss() {
+        pendingGatedAction = null
+        _pinGate.value = null
+    }
 
     val uiState: StateFlow<SettingsUiState> = combine(
         userSettingsStore.getPauseDuration(),
@@ -56,8 +103,10 @@ class SettingsViewModel @Inject constructor(private val userSettingsStore: UserS
     }
 
     fun onPauseDurationChange(minutes: Int) {
-        viewModelScope.launch {
-            userSettingsStore.setPauseDuration(minutes * 60_000L)
+        runGated {
+            viewModelScope.launch {
+                userSettingsStore.setPauseDuration(minutes * 60_000L)
+            }
         }
     }
 
@@ -73,6 +122,9 @@ class SettingsViewModel @Inject constructor(private val userSettingsStore: UserS
         }
     }
 }
+
+/** A gated action is waiting on PIN entry. [isError] is set after a wrong PIN was entered. */
+data class PinGateRequest(val mode: PinEntryMode, val isError: Boolean = false)
 
 data class SettingsUiState(
     val includeStories: Boolean = false,

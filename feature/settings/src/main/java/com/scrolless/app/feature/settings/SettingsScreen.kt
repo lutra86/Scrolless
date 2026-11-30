@@ -65,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation3.ui.LocalNavAnimatedContentScope
+import com.scrolless.app.designsystem.component.PinEntryDialog
 import com.scrolless.app.designsystem.theme.LocalSharedTransitionScope
 import com.scrolless.app.designsystem.theme.SETTINGS_TRANSITION_KEY
 import com.scrolless.app.designsystem.theme.ScrollessTheme
@@ -74,6 +75,7 @@ import kotlin.math.roundToInt
 @Composable
 fun SettingsScreen(modifier: Modifier = Modifier, onNavigateBack: () -> Unit, viewModel: SettingsViewModel = hiltViewModel()) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val pinGate by viewModel.pinGateState.collectAsStateWithLifecycle()
 
     SettingsScreenContent(
         modifier = modifier,
@@ -84,6 +86,15 @@ fun SettingsScreen(modifier: Modifier = Modifier, onNavigateBack: () -> Unit, vi
         onIncludeStoriesChange = viewModel::onIncludeStoriesChange,
         onNavigateBack = onNavigateBack,
     )
+
+    pinGate?.let { request ->
+        PinEntryDialog(
+            mode = request.mode,
+            isError = request.isError,
+            onSubmit = viewModel::onPinGateSubmit,
+            onDismiss = viewModel::onPinGateDismiss,
+        )
+    }
 }
 
 @Composable

@@ -27,9 +27,11 @@ import com.scrolless.app.core.model.SessionSegment
 import com.scrolless.app.core.model.usage.DailyUsageTotal
 import com.scrolless.app.core.model.usage.calculateWeekdayAverages
 import com.scrolless.app.core.repository.BlockingConfigRepository
+import com.scrolless.app.core.repository.PinLockRepository
 import com.scrolless.app.core.repository.SessionSegmentStore
 import com.scrolless.app.core.repository.UserSettingsStore
 import com.scrolless.app.core.util.combine
+import com.scrolless.app.designsystem.component.PinEntryMode
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.time.Duration
 import java.time.LocalDate
@@ -64,7 +66,48 @@ class HomeViewModel @Inject constructor(
     private val userSettingsStore: UserSettingsStore,
     private val blockingConfigRepository: BlockingConfigRepository,
     private val sessionSegmentStore: SessionSegmentStore,
+    private val pinLockRepository: PinLockRepository,
 ) : ViewModel() {
+
+    private val _pinGate = MutableStateFlow<PinGateRequest?>(null)
+
+    /** Non-null while a gated action is waiting on PIN entry (or its first-time creation). */
+    val pinGateState: StateFlow<PinGateRequest?> = _pinGate
+
+    private var pendingGatedAction: (() -> Unit)? = null
+
+    /** Runs [action] now if no PIN exists yet (and lets the dialog set one), otherwise after it is entered correctly. */
+    private fun runGated(action: () -> Unit) {
+        pendingGatedAction = action
+        viewModelScope.launch {
+            val pinAlreadySet = pinLockRepository.isPinSet().first()
+            _pinGate.value = PinGateRequest(mode = if (pinAlreadySet) PinEntryMode.Enter else PinEntryMode.Create)
+        }
+    }
+
+    fun onPinGateSubmit(pin: String) {
+        val request = _pinGate.value ?: return
+        viewModelScope.launch {
+            val approved = if (request.mode == PinEntryMode.Create) {
+                pinLockRepository.setPin(pin)
+                true
+            } else {
+                pinLockRepository.verifyPin(pin)
+            }
+            if (approved) {
+                _pinGate.value = null
+                pendingGatedAction?.invoke()
+                pendingGatedAction = null
+            } else {
+                _pinGate.value = request.copy(isError = true)
+            }
+        }
+    }
+
+    fun onPinGateDismiss() {
+        pendingGatedAction = null
+        _pinGate.value = null
+    }
 
     private val _selectedAveragePeriod = MutableStateFlow(UsageAveragePeriod.LAST_WEEK)
     private val selectedAnalyticsDate = MutableStateFlow(ZonedDateTime.now().toLocalDate())
@@ -229,24 +272,47 @@ class HomeViewModel @Inject constructor(
         initialValue = HomeUiState(),
     )
 
+    /** Switching to any other mode, including turning Block All off, requires the PIN. */
     fun onBlockOptionSelected(blockOption: BlockOption) {
+        runGated { applyBlockOptionSelected(blockOption) }
+    }
+
+    private fun applyBlockOptionSelected(blockOption: BlockOption) {
         Timber.i("Block option selected: %s", blockOption)
         viewModelScope.launch {
             blockingConfigRepository.setActiveOption(blockOption)
             if (blockOption == BlockOption.NothingSelected) {
-                onPauseToggle(false)
+                applyPauseToggle(false)
             }
         }
     }
 
+    /** Lowering the limit tightens it, so only raising it requires the PIN. */
     fun onTimeLimitChange(durationMillis: Long) {
+        if (durationMillis > uiState.value.settings.dailyLimitMillis) {
+            runGated { applyTimeLimitChange(durationMillis) }
+        } else {
+            applyTimeLimitChange(durationMillis)
+        }
+    }
+
+    private fun applyTimeLimitChange(durationMillis: Long) {
         Timber.d("Time limit changed: %d ms", durationMillis)
         viewModelScope.launch {
             blockingConfigRepository.configureDailyLimit(durationMillis)
         }
     }
 
+    /** Starting a Pause requires the PIN; resuming blocking early does not. */
     fun onPauseToggle(shouldPause: Boolean) {
+        if (shouldPause) {
+            runGated { applyPauseToggle(true) }
+        } else {
+            applyPauseToggle(false)
+        }
+    }
+
+    private fun applyPauseToggle(shouldPause: Boolean) {
         val pauseDuration = uiState.value.pauseDurationMillis.takeIf { it > 0 } ?: (5 * 60 * 1000L)
         val targetTimestamp = if (shouldPause) {
             System.currentTimeMillis() + pauseDuration
@@ -409,6 +475,10 @@ class HomeViewModel @Inject constructor(
         }
     }.distinctUntilChanged()
 }
+
+/** A gated action is waiting on PIN entry. [isError] is set after a wrong PIN was entered. */
+@Immutable
+data class PinGateRequest(val mode: PinEntryMode, val isError: Boolean = false)
 
 @Immutable
 data class HomeUiState(
