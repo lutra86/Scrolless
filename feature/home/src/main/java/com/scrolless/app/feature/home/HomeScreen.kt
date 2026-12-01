@@ -111,7 +111,7 @@ import com.scrolless.app.core.model.BlockableApp
 import com.scrolless.app.core.model.BlockingSettings
 import com.scrolless.app.core.model.IntervalUsage
 import com.scrolless.app.core.model.SessionSegment
-import com.scrolless.app.designsystem.component.PinEntryDialog
+import com.scrolless.app.designsystem.component.DelayGateDialog
 import com.scrolless.app.designsystem.theme.LocalSharedTransitionScope
 import com.scrolless.app.designsystem.theme.SETTINGS_TRANSITION_KEY
 import com.scrolless.app.designsystem.theme.ScrollessTheme
@@ -199,7 +199,7 @@ fun HomeScreen(
 ) {
     val context = LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-    val pinGate by viewModel.pinGateState.collectAsStateWithLifecycle()
+    val delayGate by viewModel.delayGateState.collectAsStateWithLifecycle()
 
     var showTimeLimitDialog by remember { mutableStateOf(false) }
     var showHelpDialog by remember { mutableStateOf(false) }
@@ -476,12 +476,12 @@ fun HomeScreen(
         )
     }
 
-    pinGate?.let { request ->
-        PinEntryDialog(
-            mode = request.mode,
-            isError = request.isError,
-            onSubmit = viewModel::onPinGateSubmit,
-            onDismiss = viewModel::onPinGateDismiss,
+    delayGate?.let { request ->
+        DelayGateDialog(
+            state = request.state,
+            actionLabel = request.actionLabel,
+            onConfirm = viewModel::onDelayGateConfirm,
+            onCancel = viewModel::onDelayGateCancel,
         )
     }
 

@@ -40,12 +40,10 @@ import com.scrolless.app.core.data.database.ScrollessDatabase
 import com.scrolless.app.core.data.database.dao.SessionSegmentDao
 import com.scrolless.app.core.data.database.dao.UserSettingsDao
 import com.scrolless.app.core.data.repository.BlockingConfigRepositoryImpl
-import com.scrolless.app.core.data.repository.PinLockRepositoryImpl
 import com.scrolless.app.core.data.repository.SessionSegmentStoreImpl
 import com.scrolless.app.core.data.repository.SessionTrackerImpl
 import com.scrolless.app.core.data.repository.UserSettingsStoreImpl
 import com.scrolless.app.core.repository.BlockingConfigRepository
-import com.scrolless.app.core.repository.PinLockRepository
 import com.scrolless.app.core.repository.SessionSegmentStore
 import com.scrolless.app.core.repository.SessionTracker
 import com.scrolless.app.core.repository.UserSettingsStore
@@ -132,8 +130,4 @@ object DataDiModule {
     @Provides
     @Singleton
     fun provideTimeProvider(): TimeProvider = SystemTimeProvider
-
-    @Provides
-    @Singleton
-    fun providePinLockRepository(@ApplicationContext context: Context): PinLockRepository = PinLockRepositoryImpl(context = context)
 }

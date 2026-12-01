@@ -27,11 +27,10 @@ import com.scrolless.app.core.model.SessionSegment
 import com.scrolless.app.core.model.usage.DailyUsageTotal
 import com.scrolless.app.core.model.usage.calculateWeekdayAverages
 import com.scrolless.app.core.repository.BlockingConfigRepository
-import com.scrolless.app.core.repository.PinLockRepository
 import com.scrolless.app.core.repository.SessionSegmentStore
 import com.scrolless.app.core.repository.UserSettingsStore
 import com.scrolless.app.core.util.combine
-import com.scrolless.app.designsystem.component.PinEntryMode
+import com.scrolless.app.designsystem.component.DelayGateState
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.time.Duration
 import java.time.LocalDate
@@ -40,6 +39,7 @@ import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -66,47 +66,45 @@ class HomeViewModel @Inject constructor(
     private val userSettingsStore: UserSettingsStore,
     private val blockingConfigRepository: BlockingConfigRepository,
     private val sessionSegmentStore: SessionSegmentStore,
-    private val pinLockRepository: PinLockRepository,
 ) : ViewModel() {
 
-    private val _pinGate = MutableStateFlow<PinGateRequest?>(null)
+    private val _delayGate = MutableStateFlow<DelayGateRequest?>(null)
 
-    /** Non-null while a gated action is waiting on PIN entry (or its first-time creation). */
-    val pinGateState: StateFlow<PinGateRequest?> = _pinGate
+    /** Non-null while a gated action is on cooldown or waiting for its final yes/no. */
+    val delayGateState: StateFlow<DelayGateRequest?> = _delayGate
 
     private var pendingGatedAction: (() -> Unit)? = null
+    private var delayGateJob: Job? = null
 
-    /** Runs [action] now if no PIN exists yet (and lets the dialog set one), otherwise after it is entered correctly. */
-    private fun runGated(action: () -> Unit) {
+    /** Runs [action] only after a cooldown of [GATE_DELAY_MILLIS] and a final confirmation. */
+    private fun runGated(actionLabel: String, action: () -> Unit) {
         pendingGatedAction = action
-        viewModelScope.launch {
-            val pinAlreadySet = pinLockRepository.isPinSet().first()
-            _pinGate.value = PinGateRequest(mode = if (pinAlreadySet) PinEntryMode.Enter else PinEntryMode.Create)
+        delayGateJob?.cancel()
+        delayGateJob = viewModelScope.launch {
+            val deadline = System.currentTimeMillis() + GATE_DELAY_MILLIS
+            var remaining = deadline - System.currentTimeMillis()
+            while (remaining > 0L) {
+                _delayGate.value = DelayGateRequest(actionLabel = actionLabel, state = DelayGateState.Waiting(remaining))
+                delay(minOf(remaining, GATE_TICK_MILLIS).milliseconds)
+                remaining = deadline - System.currentTimeMillis()
+            }
+            _delayGate.value = DelayGateRequest(actionLabel = actionLabel, state = DelayGateState.Confirming)
         }
     }
 
-    fun onPinGateSubmit(pin: String) {
-        val request = _pinGate.value ?: return
-        viewModelScope.launch {
-            val approved = if (request.mode == PinEntryMode.Create) {
-                pinLockRepository.setPin(pin)
-                true
-            } else {
-                pinLockRepository.verifyPin(pin)
-            }
-            if (approved) {
-                _pinGate.value = null
-                pendingGatedAction?.invoke()
-                pendingGatedAction = null
-            } else {
-                _pinGate.value = request.copy(isError = true)
-            }
-        }
-    }
-
-    fun onPinGateDismiss() {
+    fun onDelayGateConfirm() {
+        val request = _delayGate.value ?: return
+        if (request.state !is DelayGateState.Confirming) return
+        delayGateJob?.cancel()
+        _delayGate.value = null
+        pendingGatedAction?.invoke()
         pendingGatedAction = null
-        _pinGate.value = null
+    }
+
+    fun onDelayGateCancel() {
+        delayGateJob?.cancel()
+        pendingGatedAction = null
+        _delayGate.value = null
     }
 
     private val _selectedAveragePeriod = MutableStateFlow(UsageAveragePeriod.LAST_WEEK)
@@ -146,6 +144,8 @@ class HomeViewModel @Inject constructor(
         private val REVIEW_PROMPT_DELAY_MILLIS = TimeUnit.MINUTES.toMillis(5) // Show review popup after 5 minutes
         private const val REVIEW_PROMPT_MAX_ATTEMPTS = 3
         private val REVIEW_PROMPT_RETRY_DELAY_MILLIS = TimeUnit.DAYS.toMillis(1)
+        private val GATE_DELAY_MILLIS = TimeUnit.MINUTES.toMillis(5)
+        private const val GATE_TICK_MILLIS = 1_000L
     }
 
     init {
@@ -272,9 +272,10 @@ class HomeViewModel @Inject constructor(
         initialValue = HomeUiState(),
     )
 
-    /** Switching to any other mode, including turning Block All off, requires the PIN. */
+    /** Switching to any other mode, including turning Block All off, requires the cooldown. */
     fun onBlockOptionSelected(blockOption: BlockOption) {
-        runGated { applyBlockOptionSelected(blockOption) }
+        val actionLabel = if (blockOption == BlockOption.NothingSelected) "turn off blocking" else "switch modes"
+        runGated(actionLabel) { applyBlockOptionSelected(blockOption) }
     }
 
     private fun applyBlockOptionSelected(blockOption: BlockOption) {
@@ -287,10 +288,10 @@ class HomeViewModel @Inject constructor(
         }
     }
 
-    /** Lowering the limit tightens it, so only raising it requires the PIN. */
+    /** Lowering the limit tightens it, so only raising it requires the cooldown. */
     fun onTimeLimitChange(durationMillis: Long) {
         if (durationMillis > uiState.value.settings.dailyLimitMillis) {
-            runGated { applyTimeLimitChange(durationMillis) }
+            runGated("raise the daily limit") { applyTimeLimitChange(durationMillis) }
         } else {
             applyTimeLimitChange(durationMillis)
         }
@@ -303,10 +304,10 @@ class HomeViewModel @Inject constructor(
         }
     }
 
-    /** Starting a Pause requires the PIN; resuming blocking early does not. */
+    /** Starting a Pause requires the cooldown; resuming blocking early does not. */
     fun onPauseToggle(shouldPause: Boolean) {
         if (shouldPause) {
-            runGated { applyPauseToggle(true) }
+            runGated("start a Pause") { applyPauseToggle(true) }
         } else {
             applyPauseToggle(false)
         }
@@ -476,9 +477,9 @@ class HomeViewModel @Inject constructor(
     }.distinctUntilChanged()
 }
 
-/** A gated action is waiting on PIN entry. [isError] is set after a wrong PIN was entered. */
+/** A gated action is on cooldown, or waiting for its final confirmation once the cooldown ends. */
 @Immutable
-data class PinGateRequest(val mode: PinEntryMode, val isError: Boolean = false)
+data class DelayGateRequest(val actionLabel: String, val state: DelayGateState)
 
 @Immutable
 data class HomeUiState(

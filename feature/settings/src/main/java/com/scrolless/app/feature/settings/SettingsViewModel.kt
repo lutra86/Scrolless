@@ -18,63 +18,68 @@ package com.scrolless.app.feature.settings
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.scrolless.app.core.repository.PinLockRepository
 import com.scrolless.app.core.repository.UserSettingsStore
-import com.scrolless.app.designsystem.component.PinEntryMode
+import com.scrolless.app.designsystem.component.DelayGateState
 import dagger.hilt.android.lifecycle.HiltViewModel
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
+import kotlin.time.Duration.Companion.milliseconds
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 @HiltViewModel
 class SettingsViewModel @Inject constructor(
     private val userSettingsStore: UserSettingsStore,
-    private val pinLockRepository: PinLockRepository,
 ) : ViewModel() {
 
-    private val _pinGate = MutableStateFlow<PinGateRequest?>(null)
+    private val _delayGate = MutableStateFlow<DelayGateRequest?>(null)
 
-    /** Non-null while a gated action is waiting on PIN entry (or its first-time creation). */
-    val pinGateState: StateFlow<PinGateRequest?> = _pinGate
+    /** Non-null while a gated action is on cooldown or waiting for its final yes/no. */
+    val delayGateState: StateFlow<DelayGateRequest?> = _delayGate
 
     private var pendingGatedAction: (() -> Unit)? = null
+    private var delayGateJob: Job? = null
 
-    /** Changing how long Pause lasts requires the PIN, same as starting a Pause does. */
-    private fun runGated(action: () -> Unit) {
+    /** Changing how long Pause lasts requires the cooldown, same as starting a Pause does. */
+    private fun runGated(actionLabel: String, action: () -> Unit) {
         pendingGatedAction = action
-        viewModelScope.launch {
-            val pinAlreadySet = pinLockRepository.isPinSet().first()
-            _pinGate.value = PinGateRequest(mode = if (pinAlreadySet) PinEntryMode.Enter else PinEntryMode.Create)
+        delayGateJob?.cancel()
+        delayGateJob = viewModelScope.launch {
+            val deadline = System.currentTimeMillis() + GATE_DELAY_MILLIS
+            var remaining = deadline - System.currentTimeMillis()
+            while (remaining > 0L) {
+                _delayGate.value = DelayGateRequest(actionLabel = actionLabel, state = DelayGateState.Waiting(remaining))
+                delay(minOf(remaining, GATE_TICK_MILLIS).milliseconds)
+                remaining = deadline - System.currentTimeMillis()
+            }
+            _delayGate.value = DelayGateRequest(actionLabel = actionLabel, state = DelayGateState.Confirming)
         }
     }
 
-    fun onPinGateSubmit(pin: String) {
-        val request = _pinGate.value ?: return
-        viewModelScope.launch {
-            val approved = if (request.mode == PinEntryMode.Create) {
-                pinLockRepository.setPin(pin)
-                true
-            } else {
-                pinLockRepository.verifyPin(pin)
-            }
-            if (approved) {
-                _pinGate.value = null
-                pendingGatedAction?.invoke()
-                pendingGatedAction = null
-            } else {
-                _pinGate.value = request.copy(isError = true)
-            }
-        }
-    }
-
-    fun onPinGateDismiss() {
+    fun onDelayGateConfirm() {
+        val request = _delayGate.value ?: return
+        if (request.state !is DelayGateState.Confirming) return
+        delayGateJob?.cancel()
+        _delayGate.value = null
+        pendingGatedAction?.invoke()
         pendingGatedAction = null
-        _pinGate.value = null
+    }
+
+    fun onDelayGateCancel() {
+        delayGateJob?.cancel()
+        pendingGatedAction = null
+        _delayGate.value = null
+    }
+
+    companion object {
+        private val GATE_DELAY_MILLIS = TimeUnit.MINUTES.toMillis(5)
+        private const val GATE_TICK_MILLIS = 1_000L
     }
 
     val uiState: StateFlow<SettingsUiState> = combine(
@@ -103,7 +108,7 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun onPauseDurationChange(minutes: Int) {
-        runGated {
+        runGated("change the Pause duration") {
             viewModelScope.launch {
                 userSettingsStore.setPauseDuration(minutes * 60_000L)
             }
@@ -123,8 +128,8 @@ class SettingsViewModel @Inject constructor(
     }
 }
 
-/** A gated action is waiting on PIN entry. [isError] is set after a wrong PIN was entered. */
-data class PinGateRequest(val mode: PinEntryMode, val isError: Boolean = false)
+/** A gated action is on cooldown, or waiting for its final confirmation once the cooldown ends. */
+data class DelayGateRequest(val actionLabel: String, val state: DelayGateState)
 
 data class SettingsUiState(
     val includeStories: Boolean = false,
